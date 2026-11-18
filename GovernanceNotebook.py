@@ -33,11 +33,11 @@ EXTRACT_MODEL_DEPENDENCIES = True
 
 EXTRACT_REPORT_METADATA = True
 
-# EXTRACT_FABRIC_APP_QUERIES: Inspect deployed Fabric AppBackend JavaScript for
-# static DAX query literals and semantic model mappings. This uses preview
-# private endpoints and is currently supported only in the public cloud.
+# EXTRACT_FABRIC_APP_QUERIES: Inspect saved Fabric AppBackend definitions for
+# DAX queries, fragments, configured models, and direct object dependencies.
+# No hosted app session or Tabular Editor installation is required.
+# True scans all saved frontend scripts; False skips Fabric App extraction.
 EXTRACT_FABRIC_APP_QUERIES = True
-MAX_FABRIC_APP_ASSETS = 64
 
 # In[0]:
 
@@ -78,9 +78,6 @@ import re
 # Validate MAX_PARALLEL_WORKERS
 if not isinstance(MAX_PARALLEL_WORKERS, int) or MAX_PARALLEL_WORKERS < 1 or MAX_PARALLEL_WORKERS > 20:
     raise ValueError("MAX_PARALLEL_WORKERS must be an integer between 1 and 20.")
-
-if not isinstance(MAX_FABRIC_APP_ASSETS, int) or MAX_FABRIC_APP_ASSETS < 1 or MAX_FABRIC_APP_ASSETS > 256:
-    raise ValueError("MAX_FABRIC_APP_ASSETS must be an integer between 1 and 256.")
 
 # -----------------------------------tree
 # CONFIGURATION VALIDATION
@@ -147,7 +144,9 @@ _iiq_registry = {}
 # 14. AppReports - reports within apps
 # 15. FabricApps - Fabric AppBackend query-capture status
 # 16. FabricAppModels - semantic models configured for Fabric apps
-# 17. FabricAppQueries - static DAX candidates found in Fabric app assets
+# 17. FabricAppQueries - DAX queries and fragments found in saved app assets
+# 18. FabricAppQueryDependencies - direct Fabric App query/object dependency edges
+# 19. FabricAppQueryDependencyStatus - per-query resolution and coverage diagnostics
 #
 # All column names are renamed to match the PowerShell script output.
 #
@@ -166,8 +165,9 @@ import pandas as pd
 import json
 import base64
 import hashlib
+import io
+import zipfile
 import html
-import secrets
 import uuid
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -243,9 +243,11 @@ ALL_TABLE_SCHEMAS = {
     "ReportPages": {"WorkspaceId": "", "WorkspaceName": "", "ReportId": "", "ReportName": "", "PageName": "", "PageDisplayName": "", "PageOrder": 0},
     "Apps": {"AppId": "", "AppName": "", "AppLastUpdate": "", "AppDescription": "", "AppPublishedBy": "", "AppWorkspaceId": "", "WorkspaceName": ""},
     "AppReports": {"AppId": "", "AppName": "", "AppReportId": "", "AppReportType": "", "ReportName": "", "AppReportWebUrl": "", "AppReportEmbedUrl": "", "AppReportIsOwnedByMe": "", "AppReportDatasetId": "", "ReportId": "", "WorkspaceName": ""},
-    "FabricApps": {"WorkspaceId": "", "WorkspaceName": "", "AppId": "", "AppName": "", "CaptureStatus": "", "CaptureError": "", "AssetsInspected": 0, "FailedAssets": 0},
+    "FabricApps": {"WorkspaceId": "", "WorkspaceName": "", "AppId": "", "AppName": "", "CaptureStatus": "", "CaptureError": "", "AssetsInspected": 0, "FailedAssets": 0, "SkippedAssets": 0},
     "FabricAppModels": {"AppWorkspaceId": "", "AppWorkspaceName": "", "AppId": "", "AppName": "", "ConnectionAlias": "", "ModelWorkspaceId": "", "ModelWorkspaceName": "", "ModelId": "", "ModelName": "", "Evidence": ""},
-    "FabricAppQueries": {"WorkspaceId": "", "WorkspaceName": "", "AppId": "", "AppName": "", "QuerySymbol": "", "Evidence": "", "QueryText": "", "SourceUrl": "", "ConnectionAlias": "", "ModelId": "", "ModelName": "", "ModelWorkspaceId": "", "ModelWorkspaceName": "", "ModelMappingEvidence": ""},
+    "FabricAppQueries": {"WorkspaceId": "", "WorkspaceName": "", "AppId": "", "AppName": "", "QuerySymbol": "", "Evidence": "", "QueryText": "", "SourceUrl": "", "ConnectionAlias": "", "ModelId": "", "ModelName": "", "ModelWorkspaceId": "", "ModelWorkspaceName": "", "ModelMappingEvidence": "", "UnexpandedSource": "", "QueryId": "", "ModelSelection": "", "RejectedModels": "", "FittingModels": ""},
+    "FabricAppQueryDependencies": {"QueryId": "", "WorkspaceId": "", "WorkspaceName": "", "AppId": "", "AppName": "", "QuerySymbol": "", "ConnectionAlias": "", "ModelWorkspaceId": "", "ModelWorkspaceName": "", "ModelId": "", "ModelName": "", "ObjectName": "", "ObjectType": "", "DependsOn": "", "DependsOnType": "", "DependsOnTable": "", "DependencyKind": "", "DependencyDepth": 0, "Resolution": "", "Detail": "", "ReasonCode": "", "ExistsInOtherModels": ""},
+    "FabricAppQueryDependencyStatus": {"QueryId": "", "AppId": "", "AppName": "", "QuerySymbol": "", "ModelId": "", "Status": "", "DirectObjectCount": 0, "UnresolvedCount": 0, "IncompleteCount": 0, "ModelSelection": "", "FittingModels": "", "Coverage": ""},
     # Cell 2 tables
     "ModelDetail": {"Type": "", "Table": "", "Name": "", "FormatString": "", "DisplayFolder": "", "Description": "", "IsHidden": "", "TableStorageMode": "", "Expression": "", "ModelAsOfDate": "", "ModelName": "", "ModelID": "", "WorkspaceName": "", "RelationshipFromTable": "", "RelationshipFromColumn": "", "RelationshipToTable": "", "RelationshipToColumn": "", "RelationshipStatus": "", "RelationshipFromCardinality": "", "RelationshipToCardinality": "", "RelationshipCrossFilteringBehavior": ""},
     "ModelDependencies": {"ObjectName": "", "ObjectType": "", "DependsOn": "", "DependsOnType": "", "ModelAsOfDate": "", "ModelName": "", "ModelID": "", "WorkspaceName": ""},
@@ -299,6 +301,8 @@ reports_in_app_info = []
 fabric_apps_info = []
 fabric_app_models_info = []
 fabric_app_queries_info = []
+fabric_app_query_dependencies = []
+fabric_app_query_status = []
 
 # Lookup tables
 dataset_name_lookup = {}
@@ -365,6 +369,8 @@ FABRIC_APP_GUID_PATTERN = (
 
 
 def _decode_javascript_string(value):
+    if "\\" not in value:
+        return value
     result = []
     index = 0
     escapes = {
@@ -418,8 +424,630 @@ def _decode_javascript_string(value):
     return "".join(result)
 
 
+def _fabric_app_interpolations(text):
+    """Return balanced interpolation spans without executing JavaScript."""
+    def skip_literal(index):
+        delimiter = text[index]
+        cursor = index + 1
+        while cursor < len(text):
+            if text[cursor] == "\\":
+                cursor += 2
+            elif text[cursor] == delimiter:
+                return cursor + 1
+            elif delimiter == "`" and text.startswith("${", cursor):
+                cursor = expression_end(cursor + 2) + 1
+            else:
+                cursor += 1
+        raise ValueError("Unterminated JavaScript literal in interpolation.")
+
+    def expression_end(index):
+        depth = 1
+        while index < len(text):
+            character = text[index]
+            if character in "\"'`":
+                index = skip_literal(index)
+                continue
+            if text.startswith("//", index):
+                newline = text.find("\n", index + 2)
+                index = len(text) if newline < 0 else newline + 1
+                continue
+            if text.startswith("/*", index):
+                close = text.find("*/", index + 2)
+                if close < 0:
+                    raise ValueError("Unterminated JavaScript comment.")
+                index = close + 2
+                continue
+            if character == "/":
+                before = text[:index].rstrip()
+                if not before or before[-1] in "(,=:[!&|?{};+-*%<>~^":
+                    regex = re.match(
+                        r"/(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\\\[\r\n])+/[a-z]*",
+                        text[index:]
+                    )
+                    if regex:
+                        index += regex.end()
+                        continue
+            if character == "{":
+                depth += 1
+            elif character == "}":
+                depth -= 1
+                if depth == 0:
+                    return index
+            index += 1
+        raise ValueError("Unterminated JavaScript interpolation.")
+
+    spans = []
+    cursor = 0
+    while cursor < len(text):
+        start = text.find("${", cursor)
+        if start < 0:
+            break
+        end = expression_end(start + 2)
+        spans.append((start, end + 1, text[start + 2:end]))
+        cursor = end + 1
+    return spans
+
+
+class _FabricAppBindings:
+    """Scope-aware Python counterpart of the CSX template expander/import linker."""
+    def __init__(self, source, tokens):
+        self.source = source
+        self.tokens = []
+        covered = -1
+        for token in sorted(tokens, key=lambda item: (item["start"], -item["end"])):
+            if token["start"] < covered:
+                continue
+            self.tokens.append(dict(
+                token, value=token["value"].encode("utf-16-le", errors="surrogatepass").decode("utf-16-le", errors="surrogatepass")
+            ))
+            if token["kind"] in ("string", "template", "regex"):
+                covered = token["end"]
+        self.close = {}
+        self.open = {}
+        self.blocks = {}
+        stack = []
+        for index, token in enumerate(self.tokens):
+            self.blocks[index] = next(
+                (item for item in reversed(stack) if self.value(item) == "{"), None
+            )
+            if token["kind"] != "punct":
+                continue
+            value = token["value"]
+            if value in ("(", "[", "{"):
+                stack.append(index)
+            elif value in (")", "]", "}") and stack:
+                opening = stack.pop()
+                if self.value(opening) != {")": "(", "]": "[", "}": "{"}[value]:
+                    raise ValueError("Unbalanced JavaScript delimiters.")
+                self.close[opening] = index
+                self.open[index] = opening
+        self.functions = []
+        self.declarations = {}
+        self.imports = []
+        self.exports = {}
+        self.imported = {}
+        self.field_catalog = sorted({
+            self.value(index + 2)
+            for index in range(len(self.tokens) - 2)
+            if self.value(index) == "field" and self.value(index + 1) == ":"
+            and self.tokens[index + 2]["kind"] == "string"
+            and re.fullmatch(r"""[^\[\]'"\r\n]{1,100}""", self.value(index + 2))
+        })
+        self._read_functions()
+        self.functions_by_body = {function["body"]: function for function in self.functions}
+        self.functions_by_name_index = {
+            function["name_index"]: function for function in self.functions if function["name_index"] is not None
+        }
+        self._read_declarations()
+        self._read_modules()
+        self.value_helpers = {}
+        for function in self.functions:
+            index = function["name_index"]
+            if index is not None and self._is_value_function(function):
+                self.value_helpers[self.value(index)] = function
+
+    def value(self, index):
+        return self.tokens[index]["value"] if index is not None and 0 <= index < len(self.tokens) else ""
+
+    def ranges(self, start, end):
+        parts = []
+        cursor = start
+        part = start
+        while cursor < end:
+            if cursor in self.close:
+                cursor = self.close[cursor] + 1
+                continue
+            if self.value(cursor) == ",":
+                parts.append((part, cursor))
+                part = cursor + 1
+            cursor += 1
+        if part < end:
+            parts.append((part, end))
+        return parts
+
+    def expression_end(self, start):
+        cursor = start
+        while cursor < len(self.tokens):
+            if cursor in self.close:
+                cursor = self.close[cursor] + 1
+                continue
+            if self.tokens[cursor]["kind"] == "punct" and self.value(cursor) in (",", ";", ")", "]", "}"):
+                break
+            cursor += 1
+        return cursor
+
+    def _read_functions(self):
+        seen = set()
+        for index, token in enumerate(self.tokens):
+            parameter_start = parameter_end = body = None
+            name_index = None
+            if token["kind"] == "word" and token["value"] == "function":
+                opening = index + 1
+                if self.value(opening) == "*":
+                    opening += 1
+                if self.value(opening) != "(":
+                    name_index = opening
+                    opening += 1
+                if opening in self.close and self.value(opening) == "(":
+                    parameter_start, parameter_end = opening + 1, self.close[opening]
+                    body = parameter_end + 1
+            elif token["kind"] == "punct" and token["value"] == "=>":
+                if self.value(index - 1) == ")" and index - 1 in self.open:
+                    opening = self.open[index - 1]
+                    parameter_start, parameter_end = opening + 1, index - 1
+                    if self.value(opening - 1) == "=":
+                        name_index = opening - 2
+                elif index > 0 and self.tokens[index - 1]["kind"] == "word":
+                    parameter_start, parameter_end = index - 1, index
+                    if self.value(index - 2) == "=":
+                        name_index = index - 3
+                body = index + 1
+            elif (
+                token["kind"] == "word" and self.value(index + 1) == "("
+                and token["value"] not in {"if", "for", "while", "switch", "with"}
+                and index + 1 in self.close
+                and self.value(self.close[index + 1] + 1) == "{"
+            ):
+                parameter_start, parameter_end = index + 2, self.close[index + 1]
+                body = parameter_end + 1
+            if parameter_start is None or body is None or body >= len(self.tokens) or body in seen:
+                continue
+            seen.add(body)
+            end = self.close.get(body) if self.value(body) == "{" else self.expression_end(body)
+            if end is None:
+                continue
+            parameters = []
+            for first, last in self.ranges(parameter_start, parameter_end):
+                parameters.append(
+                    self.value(first) if self.tokens[first]["kind"] == "word"
+                    and (first + 1 == last or self.value(first + 1) == "=") else ""
+                )
+            function = {
+                "body": body, "end": end, "parameters": parameters,
+                "start": self.tokens[parameter_start - 1 if parameter_start else 0]["start"],
+                "stop": self.tokens[min(end, len(self.tokens) - 1)]["end"],
+                "name_index": name_index
+            }
+            self.functions.append(function)
+            for cursor in range(parameter_start, parameter_end):
+                if self.tokens[cursor]["kind"] == "word":
+                    self._declare(self.value(cursor), function["start"], function["stop"], None)
+
+    def _declare(self, name, start, end, binding):
+        self.declarations.setdefault(name, []).append((start, end, binding))
+
+    def _scope(self, index, function_scoped=False):
+        position = self.tokens[index]["start"]
+        if function_scoped:
+            scopes = [function for function in self.functions if function["start"] <= position <= function["stop"]]
+            if scopes:
+                function = min(scopes, key=lambda item: item["stop"] - item["start"])
+                return function["start"], function["stop"]
+        elif self.blocks[index] in self.close:
+            opening = self.blocks[index]
+            return self.tokens[opening]["start"], self.tokens[self.close[opening]]["end"]
+        return 0, len(self.source) + 1
+
+    def _literal(self, start, end):
+        while start < end and self.value(start) == "(" and self.close.get(start) == end - 1:
+            start += 1
+            end -= 1
+        if start + 1 == end and self.tokens[start]["kind"] in ("string", "template"):
+            return self.value(start)
+        return None
+
+    def _function_binding(self, function):
+        body, end = function["body"], function["end"]
+        text = self._literal(body, end)
+        if self.value(body) == "{":
+            pieces = []
+            cursor = body + 1
+            while cursor < end:
+                nested = self.functions_by_body.get(cursor)
+                if nested and nested is not function:
+                    cursor = nested["end"] + 1
+                    continue
+                if self.tokens[cursor]["kind"] != "word" or self.value(cursor) != "return":
+                    cursor += 1
+                    continue
+                stop = min(self.expression_end(cursor + 1), end)
+                scan = cursor + 1
+                while scan < stop:
+                    token = self.tokens[scan]
+                    if scan in self.close:
+                        scan = self.close[scan] + 1
+                        continue
+                    if token["kind"] == "template" or (
+                        token["kind"] == "string"
+                        and re.search(r"(?<![\w.])[A-Z][A-Z0-9.]{2,}\s*\(|\[[A-Za-z_][^\]]*\]", token["value"])
+                    ):
+                        pieces.append(token["value"])
+                    scan += 1
+                cursor = stop + 1
+            text = " ".join(pieces) if pieces else None
+        if text is None:
+            return None
+        return {
+            "kind": "function", "text": text, "parameters": function["parameters"],
+            "position": self.tokens[body]["start"], "home": self
+        }
+
+    def _read_declarations(self):
+        declared = set()
+        for index, token in enumerate(self.tokens):
+            if token["kind"] != "word" or token["value"] not in ("const", "let", "var", "class", "function"):
+                continue
+            keyword = token["value"]
+            cursor = index + 1
+            if self.value(cursor) == "*":
+                cursor += 1
+            if keyword in ("const", "let", "var") and self.value(cursor) in ("{", "[") and cursor in self.close:
+                start, end = self._scope(cursor, keyword == "var")
+                for item in self.tokens[cursor + 1:self.close[cursor]]:
+                    if item["kind"] == "word":
+                        self._declare(item["value"], start, end, None)
+                continue
+            while cursor < len(self.tokens) and self.tokens[cursor]["kind"] == "word":
+                if cursor in declared:
+                    break
+                declared.add(cursor)
+                name = self.value(cursor)
+                start, end = self._scope(cursor, keyword in ("var", "function"))
+                binding = None
+                function = self.functions_by_name_index.get(cursor)
+                stop = cursor + 1
+                if function:
+                    binding = self._function_binding(function)
+                    stop = function["end"] + (self.value(function["body"]) == "{")
+                elif self.value(cursor + 1) == "=":
+                    stop = self.expression_end(cursor + 2)
+                    text = self._literal(cursor + 2, stop)
+                    if text is not None:
+                        binding = {"kind": "constant", "text": text, "position": token["start"], "home": self}
+                    elif stop == cursor + 3 and self.tokens[cursor + 2]["kind"] == "word":
+                        binding = {"kind": "alias", "name": self.value(cursor + 2), "position": self.tokens[cursor]["start"], "home": self}
+                self._declare(name, start, end, binding)
+                if keyword not in ("const", "let", "var") or self.value(stop) != ",":
+                    break
+                cursor = stop + 1
+        for index, token in enumerate(self.tokens):
+            if index in declared or token["kind"] != "word" or token["value"] not in self.declarations:
+                continue
+            if self.value(index - 1) == "." or self.value(index + 1) != "=":
+                continue
+            declarations = self.declarations[token["value"]]
+            visible = [(end - start, entry) for entry, (start, end, _) in enumerate(declarations) if start <= token["start"] <= end]
+            if visible:
+                _, entry = min(visible)
+                start, end, _ = declarations[entry]
+                declarations[entry] = (start, end, None)
+
+    def _read_modules(self):
+        for index, token in enumerate(self.tokens):
+            if token["kind"] != "word" or token["value"] not in ("import", "export"):
+                continue
+            exporting = token["value"] == "export"
+            if self.value(index + 1) == "{" and index + 1 in self.close:
+                close = self.close[index + 1]
+                provider = self.value(close + 2) if self.value(close + 1) == "from" else ""
+                for start, end in self.ranges(index + 2, close):
+                    name = self.value(start)
+                    alias = self.value(start + 2) if self.value(start + 1) == "as" else name
+                    if exporting:
+                        self.exports[alias] = name
+                        if provider:
+                            self.imports.append((name, name, provider))
+                    elif provider:
+                        self.imports.append((alias, name, provider))
+            elif exporting and self.value(index + 1) in ("const", "let", "var", "function", "class"):
+                name = self.value(index + 2)
+                self.exports[name] = name
+
+    def _is_value_function(self, function):
+        body, end = function["body"], function["end"]
+        ranges = [(body, end)]
+        if self.value(body) == "{":
+            ranges = [
+                (index + 1, min(self.expression_end(index + 1), end))
+                for index in range(body + 1, end) if self.value(index) == "return"
+                and self.tokens[index]["kind"] == "word"
+            ]
+        if not ranges:
+            return False
+        for start, stop in ranges:
+            tokens = self.tokens[start:stop]
+            arithmetic = (
+                any(token["value"] in ("*", "+", "-", "/", "%", "Math", "Date", "Number") for token in tokens)
+                and not any(token["kind"] in ("string", "template", "regex") for token in tokens)
+            )
+            escaping = (
+                self.value(start) in function["parameters"] and self.value(start + 1) == "."
+                and self.value(start + 2) in ("replace", "replaceAll")
+                and self.close.get(start + 3) == stop - 1
+            )
+            if not arithmetic and not escaping:
+                return False
+        return True
+
+    def is_value_expression(self, expression, text, position):
+        trimmed = expression.strip()
+        single_call = False
+        opening = trimmed.find("(")
+        if opening > 0 and trimmed.endswith(")"):
+            try:
+                self._split_arguments(trimmed[opening + 1:-1])
+                single_call = True
+            except ValueError:
+                single_call = False
+        if single_call and re.fullmatch(r"(?:Math\.[A-Za-z]+|[A-Za-z_$][\w$]*\.(?:replace|replaceAll))\([\s\S]*\)", trimmed):
+            return True
+        helper = re.fullmatch(r"([A-Za-z_$][\w$]*)\([\s\S]*\)", trimmed)
+        if single_call and helper and helper[1] in self.value_helpers:
+            function = self.value_helpers[helper[1]]
+            index = function["name_index"]
+            start, end = self._scope(index)
+            declarations = [item for item in self.declarations.get(helper[1], ()) if item[0] <= position <= item[1]]
+            if start <= position <= end and len(declarations) == 1:
+                return True
+        if "`" in expression:
+            return False
+        occurrences = list(re.finditer(re.escape("${" + expression + "}"), text))
+        return bool(occurrences) and all(
+            text[:match.start()].rstrip().endswith("{") and text[match.end():].lstrip().startswith("}")
+            for match in occurrences
+        )
+
+    def lookup(self, name, position, active=frozenset()):
+        key = (id(self), name, position)
+        if key in active:
+            return None
+        candidates = [item for item in self.declarations.get(name, ()) if item[0] <= position <= item[1]]
+        if not candidates:
+            return self.imported.get(name)
+        width = min(end - start for start, end, _ in candidates)
+        closest = [binding for start, end, binding in candidates if end - start == width]
+        if len(closest) != 1 or closest[0] is None:
+            return None
+        binding = closest[0]
+        if binding["kind"] == "alias":
+            return binding["home"].lookup(binding["name"], binding["position"], active | {key})
+        return binding
+
+    def expand(self, text, position, depth=0, active=frozenset(), arguments=None):
+        if depth >= 4:
+            return text
+        arguments = arguments or {}
+        parts = []
+        cursor = 0
+        for start, end, expression in _fabric_app_interpolations(text):
+            parts.append(text[cursor:start])
+            replacement = self.resolve(expression, position, depth, active, arguments)
+            parts.append(text[start:end] if replacement is None else replacement)
+            cursor = end
+        parts.append(text[cursor:])
+        return "".join(parts)
+
+    def resolve(self, expression, position, depth, active, arguments):
+        name = expression.strip()
+        if name in arguments:
+            return arguments[name]
+        literal_pattern = r"""(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')"""
+        if re.fullmatch(literal_pattern, name):
+            return _decode_javascript_string(name[1:-1])
+        identifier = re.fullmatch(r"[A-Za-z_$][\w$]*", name)
+        call = re.fullmatch(r"([A-Za-z_$][\w$]*)\s*\(([\s\S]*)\)", name)
+        values = None
+        if call:
+            try:
+                values = self._split_arguments(call[2])
+            except ValueError:
+                call = None
+        if identifier or call:
+            symbol = name if identifier else call[1]
+            binding = self.lookup(symbol, position)
+            key = (id(self), symbol)
+            if binding is None or key in active or depth >= 4:
+                return None
+            scope = arguments if identifier and binding["home"] is self else {}
+            if call:
+                if binding["kind"] != "function":
+                    return None
+                if len(values) > len(binding["parameters"]):
+                    return None
+                for parameter, value in zip(binding["parameters"], values):
+                    value = value.strip()
+                    if value in arguments:
+                        value = arguments[value]
+                    elif re.fullmatch(literal_pattern, value):
+                        value = _decode_javascript_string(value[1:-1])
+                    else:
+                        value = "${" + value + "}"
+                    scope[parameter] = value
+            elif binding["kind"] != "constant":
+                return None
+            return binding["home"].expand(binding["text"], binding["position"], depth + 1, active | {key}, scope)
+        # Preserve conditionals, but expose DAX returned by helpers in their branches.
+        if depth >= 3:
+            return None
+        changed = False
+
+        def inline(match):
+            nonlocal changed
+            if not match.group("call"):
+                return match[0]
+            resolved = self.resolve(match["call"], position, depth + 1, active, arguments)
+            if resolved is None:
+                return match[0]
+            changed = True
+            return "`" + resolved.replace("\\", "\\\\").replace("`", "\\`") + "`"
+
+        expanded = re.sub(
+            r'''"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`'''
+            r'''|/(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\\\[\r\n])+/[a-z]*'''
+            r'''|(?P<call>(?<![\w$.])[A-Za-z_$][\w$]*\([^()]*\))''',
+            inline, expression
+        )
+        return "${" + expanded + "}" if changed else None
+
+    @staticmethod
+    def _split_arguments(text):
+        parts = []
+        stack = []
+        quote_character = ""
+        start = 0
+        cursor = 0
+        while cursor < len(text):
+            character = text[cursor]
+            if quote_character:
+                if character == "\\":
+                    cursor += 2
+                    continue
+                if character == quote_character:
+                    quote_character = ""
+            elif character in "\"'`":
+                quote_character = character
+            elif character in "([{":
+                stack.append(character)
+            elif character in ")]}":
+                if not stack:
+                    raise ValueError("Unbalanced JavaScript call arguments.")
+                stack.pop()
+            elif character == "," and not stack:
+                parts.append(text[start:cursor])
+                start = cursor + 1
+            cursor += 1
+        if stack or quote_character:
+            raise ValueError("Unbalanced JavaScript call arguments.")
+        if text.strip():
+            parts.append(text[start:])
+        return parts
+
+    def finish(self, catalog):
+        for query in catalog["queries"]:
+            query["text"] = self.expand(query["text"], query["start"]).strip()
+            query["expressions"] = [expression for _, _, expression in _fabric_app_interpolations(query["text"])]
+            if not query["expressions"] and query["evidence"] == "DynamicTemplate":
+                query["evidence"] = "StaticCandidate"
+            values = []
+            notes = []
+            nested_expressions = [
+                nested for expression in query["expressions"]
+                for _, _, nested in _fabric_app_interpolations(expression)
+            ]
+            for expression in query["expressions"] + nested_expressions:
+                trimmed = expression.strip()
+                context = query["text"] if expression in query["expressions"] else "\n".join(query["expressions"])
+                if self.is_value_expression(expression, context, query["start"]):
+                    values.append(expression)
+                    continue
+                if expression in nested_expressions:
+                    continue
+                head = re.match(r"[A-Za-z_$][\w$]*", trimmed)
+                names = ([head[0]] if head else []) + re.findall(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(", trimmed)
+                for name in names:
+                    if len(notes) >= 6:
+                        break
+                    if name in {"Math", "Date", "String", "Number", "Boolean", "Object", "Array", "JSON"} or re.fullmatch(r"[A-Z][A-Z0-9_.]*", name):
+                        continue
+                    declaration = self.lookup(name, query["start"])
+                    detail = "could not be expanded statically"
+                    if declaration is None:
+                        detail = "is runtime, shadowed, or has no unambiguous static declaration"
+                    note = name + " " + detail
+                    if note not in notes:
+                        notes.append(note)
+            query["valueExpressions"] = values
+            query["unexpandedSource"] = " || ".join(notes)[:3000]
+        catalog["constants"] = {
+            name: binding["text"]
+            for name in self.declarations
+            for binding in [self.lookup(name, 0)]
+            if binding and binding["kind"] == "constant" and re.fullmatch(r"'(?:[^']|'')+'", binding["text"])
+        }
+        catalog["fieldCatalog"] = self.field_catalog
+        catalog["_bindings"] = self
+        return catalog
+
+
+def _link_fabric_app_catalogs(assets):
+    by_uri = {asset["uri"]: asset for asset in assets}
+    linked = set()
+    building = set()
+
+    def link(asset):
+        uri = asset["uri"]
+        if "_source" in asset:
+            asset["catalog"] = _extract_fabric_app_catalog(asset.pop("_source"))
+        bindings = asset["catalog"]["_bindings"]
+        if uri in linked or uri in building:
+            return bindings
+        building.add(uri)
+        for local, name, relative in bindings.imports:
+            provider = by_uri.get(urljoin(uri, relative))
+            if provider is None or local in bindings.declarations:
+                continue
+            provider_bindings = link(provider)
+            exported = provider_bindings.exports.get(name)
+            if exported:
+                binding = provider_bindings.lookup(exported, 0)
+                if binding:
+                    bindings.imported[local] = binding
+        building.remove(uri)
+        linked.add(uri)
+        bindings.finish(asset["catalog"])
+        return bindings
+
+    for asset in assets:
+        if "_bindings" in asset["catalog"]:
+            link(asset)
+
+
+def _fabric_app_needs_parsing(source):
+    escapes = re.compile(r"\\(?:u\{[0-9a-fA-F]{1,6}\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[\s\S])")
+    text = escapes.sub(lambda match: _decode_javascript_string(match[0]), source)
+    if re.search(r"\b(?:EVALUATE|DEFINE)\b(?=\s|/\*|--|\$\{|['\"(\[])", text, re.IGNORECASE):
+        return True
+    if re.search(r"\b(?:semanticModels|field)[\"']?\s*:", text, re.IGNORECASE):
+        return True
+    literals = re.finditer(r'''"((?:\\[\s\S]|[^"\\\r\n])*)"|'((?:\\[\s\S]|[^'\\\r\n])*)'|`((?:\\[\s\S]|[^`\\])*)`''', source)
+    for literal in literals:
+        candidate = next(value for value in literal.groups() if value is not None)
+        if "[" not in candidate and not re.search(r"\\[ux]", candidate):
+            continue
+        candidate = escapes.sub(lambda match: _decode_javascript_string(match[0]), candidate)
+        if (
+            re.fullmatch(r"\[[A-Za-z_][^\]\r\n]*\]", candidate)
+            and not re.search(r"""^\[object\s|["'=\\<>]""", candidate)
+        ) or re.search(r"'[^'\r\n]+'\s*\[", candidate) or (
+            re.search(r"(?<![\w'\]])\[[A-Za-z_][^\]\r\n]*\]", candidate)
+            and re.search(r"(?<![\w.])[A-Z][A-Z0-9.]{2,}\s*\(", candidate)
+        ):
+            return True
+    return False
+
+
 def _extract_fabric_app_catalog(source):
-    """Port of Get-FabricAppDaxSource, including its static routing heuristics."""
+    """Extract literals and connection routes, then expand statically known templates."""
     # .NET offsets and bounded prefix searches count UTF-16 code units.
     source = "".join(
         character if ord(character) <= 0xFFFF else
@@ -428,6 +1056,7 @@ def _extract_fabric_app_catalog(source):
         for character in source
     )
     queries = []
+    query_count = fragment_count = 0
     script_references = set()
     tokens = []
     lex = re.compile(
@@ -447,6 +1076,7 @@ def _extract_fabric_app_catalog(source):
     }
 
     def add_literal(start, end, text, expressions):
+        nonlocal query_count, fragment_count
         if (
             not expressions
             and re.match(
@@ -456,7 +1086,32 @@ def _extract_fabric_app_catalog(source):
             )
         ):
             script_references.add(text)
-        if not re.match(r"^\s*(?:EVALUATE|DEFINE)\b", text, re.IGNORECASE):
+        query_start = r"^(?:\s+|(?://|--)[^\r\n]*(?:\r?\n|$)|/\*[\s\S]*?\*/)*"
+        is_query = bool(re.match(query_start + r"(?:EVALUATE|DEFINE)\b", text, re.IGNORECASE))
+        if not is_query and expressions and text.lstrip().startswith("${"):
+            remaining = text.lstrip()
+            for expression in expressions:
+                marker = "${" + expression + "}"
+                if not remaining.startswith(marker):
+                    break
+                remaining = remaining[len(marker):].lstrip()
+            is_query = bool(re.match(query_start + r"(?:EVALUATE|DEFINE|VAR)\b", remaining, re.IGNORECASE))
+        fragment_evidence = ""
+        if not is_query and len(text) > 2 and "[" in text:
+            if not expressions and re.fullmatch(r"\[[A-Za-z_][^\]\r\n]*\]", text):
+                artifact = re.fullmatch(
+                    r"""\[(?:object [A-Za-z]\w*|null|undefined|NaN|Infinity|Circular|Object|Array|Function|Symbol|Getter|Setter|Getter/Setter|[a-z0-9]+(?:[-.][a-z0-9]+)+|[^\]]*["'=\\<>][^\]]*)\]""",
+                    text
+                )
+                if not artifact:
+                    fragment_evidence = "ConfigExpression"
+            elif len(text) > 20 and (
+                re.search(r"'[^'\r\n]+'\[[^\]\r\n]+\]", text)
+                or (re.search(r"(?<![\w'\]])\[[A-Za-z_][^\]\r\n]*\]", text)
+                    and re.search(r"(?<![\w.])[A-Z][A-Z0-9.]{2,}\s*\(|\b(?:EVALUATE|DEFINE|VAR)\b", text))
+            ):
+                fragment_evidence = "DaxFragment"
+        if not is_query and not fragment_evidence:
             return
         prefix = source[max(0, start - 300):start]
         owner_match = re.search(
@@ -468,10 +1123,17 @@ def _extract_fabric_app_catalog(source):
         if owner_match:
             symbol = owner_match.group("function") or owner_match.group("variable") or ""
         if not symbol:
-            symbol = f"query_{len(queries) + 1}"
+            if is_query:
+                query_count += 1
+                symbol = f"query_{query_count}"
+            else:
+                fragment_count += 1
+                symbol = f"fragment_{fragment_count}"
+        elif is_query:
+            query_count += 1
         queries.append({
             "symbol": symbol,
-            "evidence": "DynamicTemplate" if expressions else "StaticCandidate",
+            "evidence": fragment_evidence or ("DynamicTemplate" if expressions else "StaticCandidate"),
             "text": text.strip(),
             "expressions": expressions,
             "start": start,
@@ -560,6 +1222,7 @@ def _extract_fabric_app_catalog(source):
         return index
 
     scan_code(0)
+    bindings = _FabricAppBindings(source, tokens)
     # Retain lexer emission order, including interpolation tokens before their template.
     top_level_tokens = tokens
 
@@ -635,17 +1298,6 @@ def _extract_fabric_app_catalog(source):
             scan_offset = line_start
         query["line"] = line
         query["column"] = query["start"] - line_start + 1
-
-    alias_variables = {}
-    for token_index in range(len(top_level_tokens) - 2):
-        name, operator, value = top_level_tokens[token_index:token_index + 3]
-        if (
-            name["kind"] == "word"
-            and operator["value"] == "="
-            and value["kind"] == "string"
-            and re.fullmatch(r"[A-Za-z_$][\w$]*", value["value"])
-        ):
-            alias_variables[name["value"].casefold()] = value["value"]
 
     def matching_token(open_index, open_value, close_value):
         depth = 0
@@ -776,7 +1428,9 @@ def _extract_fabric_app_catalog(source):
         ):
             return token["value"]
         if token["kind"] == "word":
-            return alias_variables.get(token["value"].casefold(), "")
+            binding = bindings.lookup(token["value"], token["start"])
+            if binding and binding["kind"] == "constant" and re.fullmatch(r"[A-Za-z_$][\w$]*", binding["text"]):
+                return binding["text"]
         return ""
 
     _fa_cache = {}
@@ -1248,10 +1902,11 @@ def _extract_fabric_app_catalog(source):
         wrapper_matches = list(re.finditer(
             r'''(?<![\w$])[a-zA-Z_$][\w$]*\s*\(\s*["'](?P<route>[a-zA-Z_$][\w$]*)["']\s*,''', prefix
         ))
-        if wrapper_matches:
+        heuristic_fallback = not aliases
+        if heuristic_fallback and wrapper_matches:
             aliases.add(wrapper_matches[-1]["route"])
         owner = owner_by_start[query["start"]]
-        if owner and not owner.lower().startswith("query_"):
+        if heuristic_fallback and owner and not owner.lower().startswith("query_"):
             owner_pattern = r"(?<![\w$])" + re.escape(owner) + r"(?![\w$])"
             for match in re.finditer(
                 owner_pattern + r'''\s*\(\s*["'](?P<route>[a-zA-Z_$][\w$]*)["']\s*,''', source
@@ -1279,35 +1934,12 @@ def _extract_fabric_app_catalog(source):
         for field in ("text", "literalSource"):
             query[field] = unicode_text(query[field])
         query["expressions"] = [unicode_text(value) for value in query["expressions"]]
-    return {
+    catalog = {
         "queries": queries,
         "scriptReferences": sorted(unicode_text(value) for value in script_references),
         "modelMappings": mappings
     }
-
-
-def _fabric_app_token(resource):
-    from notebookutils import mssparkutils
-    token = mssparkutils.credentials.getToken(resource)
-    if not token:
-        raise RuntimeError(f"Could not acquire an access token for {resource}.")
-    return token
-
-
-def _fabric_app_request(session, method, url, headers=None, json_body=None):
-    response = session.request(
-        method,
-        url,
-        headers=headers or {},
-        json=json_body,
-        allow_redirects=False,
-        timeout=60
-    )
-    if response.status_code != 200:
-        raise RuntimeError(f"Request failed with HTTP {response.status_code}: {url}")
-    if len(response.content) > 20 * 1024 * 1024:
-        raise RuntimeError(f"Response exceeded the 20 MB asset limit: {url}")
-    return response
+    return bindings.finish(catalog)
 
 
 def _fabric_rest_json(client, path):
@@ -1319,14 +1951,195 @@ def _fabric_rest_json(client, path):
     return response.json()
 
 
-def _validated_fabric_app_uri(value, host_suffix):
-    parsed = urlparse(value)
-    if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in (None, 443):
-        raise ValueError("Fabric App endpoint must be a standard HTTPS URL.")
-    host = (parsed.hostname or "").lower()
-    if not host.endswith(host_suffix.lower()) or host == host_suffix.lstrip(".").lower():
-        raise ValueError(f"Unexpected Fabric App endpoint host: {host}")
-    return parsed
+def _get_fabric_app_definition(client, workspace_id, app_id):
+    endpoint = f"v1/workspaces/{workspace_id}/items/{app_id}/getDefinition"
+    response = client.post(endpoint, json={})
+    if response.status_code == 202:
+        location = response.headers.get("Location", "")
+        if not location and response.headers.get("x-ms-operation-id"):
+            location = "v1/operations/" + response.headers["x-ms-operation-id"]
+        operation = urlparse(location)
+        operation_host = (operation.hostname or "").lower()
+        allowed_host = operation_host == "api.fabric.microsoft.com" or operation_host.endswith(".analysis.windows.net")
+        if (
+            operation.scheme not in ("", "https")
+            or operation.scheme and not operation.netloc
+            or operation.netloc and not allowed_host
+            or operation.username is not None or operation.password is not None
+            or operation.port not in (None, 443)
+            or operation.query or operation.fragment
+        ):
+            raise ValueError("Unexpected Fabric operation URL.")
+        # Regional Location headers identify public API operations; never forward credentials to their host.
+        operation_path = operation.path.strip("/")
+        if not re.fullmatch(r"v1/operations/" + FABRIC_APP_GUID_PATTERN, operation_path):
+            raise ValueError("Missing or invalid Fabric operation location.")
+        deadline = time.monotonic() + 360
+        while True:
+            delay = max(1, int(response.headers.get("Retry-After", "3")))
+            if time.monotonic() + delay >= deadline:
+                raise TimeoutError("Fabric App definition export timed out.")
+            time.sleep(delay)
+            response = client.get(operation_path)
+            if response.status_code != 200:
+                raise RuntimeError(f"Fabric operation failed with HTTP {response.status_code}.")
+            status = response.json().get("status")
+            if status == "Succeeded":
+                response = client.get(operation_path + "/result")
+                break
+            if status not in ("NotStarted", "Running"):
+                raise RuntimeError(f"Fabric App definition export ended with status {status!r}.")
+    if response.status_code != 200:
+        raise RuntimeError(f"Fabric App definition export failed with HTTP {response.status_code}.")
+    parts = response.json().get("definition", {}).get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise ValueError("Fabric App definition has no parts.")
+    return parts
+
+
+def _fabric_app_part_path(value):
+    value = value.replace("\\", "/")
+    if not value or any(
+        not segment or segment in (".", "..") or re.search(r'[:\x00-\x1f]', segment)
+        for segment in value.split("/")
+    ):
+        raise ValueError(f"Unsafe Fabric App definition path: {value!r}.")
+    return value
+
+
+def _fabric_app_definition_files(parts):
+    files = {}
+    seen = set()
+    total_size = 0
+
+    def add(path, content):
+        nonlocal total_size
+        path = _fabric_app_part_path(path)
+        if path.casefold() in seen:
+            raise ValueError(f"Duplicate Fabric App definition path: {path}.")
+        seen.add(path.casefold())
+        total_size += len(content)
+        if len(content) > 64 * 1024 * 1024 or total_size > 256 * 1024 * 1024:
+            raise ValueError("Fabric App definition exceeds the 64 MB part or 256 MB total limit.")
+        files[path] = content
+
+    for part in parts:
+        if part.get("payloadType") != "InlineBase64":
+            raise ValueError(f"Unsupported Fabric App payload type: {part.get('payloadType')!r}.")
+        add(part["path"], base64.b64decode(part["payload"], validate=True))
+    for name in ("static-app", "static"):
+        archive_path = f"frontend/{name}.zip"
+        if archive_path not in files:
+            continue
+        with zipfile.ZipFile(io.BytesIO(files.pop(archive_path))) as archive:
+            for entry in archive.infolist():
+                if entry.is_dir():
+                    continue
+                relative = _fabric_app_part_path(entry.filename)
+                if entry.file_size > 64 * 1024 * 1024 or total_size + entry.file_size > 256 * 1024 * 1024:
+                    raise ValueError("Expanded Fabric App frontend exceeds the definition size limit.")
+                add(f"frontend/{name}/{relative}", archive.read(entry))
+    return files
+
+
+def _fabric_app_configured_models(text):
+    """Read the explicit connector-mapping subset used by the PowerShell extractor."""
+    def scalar(value):
+        value = value.strip()
+        if value.startswith('"'):
+            match = re.fullmatch(r'("(?:\\.|[^"\\])*")\s*(?:#.*)?', value)
+            if not match:
+                raise ValueError("Unsupported quoted connector value.")
+            return json.loads(match[1])
+        if value.startswith("'"):
+            match = re.fullmatch(r"'((?:''|[^'])*)'\s*(?:#.*)?", value)
+            if not match:
+                raise ValueError("Unsupported quoted connector value.")
+            return match[1].replace("''", "'")
+        value = re.sub(r"\s+#.*$", "", value).strip()
+        if not value or re.match(r"""[&*!|>{}\[\],%@`"'#]|.*:\s""", value):
+            raise ValueError("Unsupported connector scalar, merge, or anchor.")
+        return value
+
+    lines = text.splitlines()
+    headers = [
+        (index, match[1].strip())
+        for index, line in enumerate(lines)
+        for match in [re.match(r"""^(?:connectors|"connectors"|'connectors')\s*:(.*)$""", line)]
+        if match
+    ]
+    if len(headers) != 1:
+        raise ValueError("Expected exactly one connectors section in rayfin.yml.")
+    header, header_value = headers[0]
+    header_value = re.sub(r"\s+#.*$", "", header_value).strip()
+    if header_value and header_value != "{}" and not header_value.startswith("#"):
+        raise ValueError("Expected an indented connectors mapping.")
+    connectors = {}
+    alias_indent = None
+    current = None
+    pair_pattern = re.compile(r"""^( *)(("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:#"']+?))\s*:\s*(.*)$""")
+    for line in lines[header + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            break
+        if re.match(r"^\s*\t", line) or header_value == "{}":
+            raise ValueError("Unsupported connector indentation.")
+        pair = pair_pattern.match(line)
+        if not pair:
+            indent = len(line) - len(line.lstrip(" "))
+            if current and current["indent"] is not None and indent > current["indent"]:
+                continue
+            raise ValueError("Unsupported connector mapping structure.")
+        indent, key, value = len(pair[1]), scalar(pair[2]), pair[4].strip()
+        if key == "<<":
+            raise ValueError("Connector merges are not supported.")
+        if alias_indent is None:
+            alias_indent = indent
+        if indent == alias_indent:
+            if (value and not value.startswith("#")) or key in connectors:
+                raise ValueError(f"Unsupported or duplicate connector {key!r}.")
+            current = {"type": "", "config": {}, "indent": None, "config_indent": None, "active": "", "seen": set()}
+            connectors[key] = current
+        elif current is None or indent < alias_indent:
+            raise ValueError("Unsupported connector indentation.")
+        else:
+            if current["indent"] is None:
+                current["indent"] = indent
+            if indent < current["indent"]:
+                raise ValueError("Unsupported connector property indentation.")
+            if indent == current["indent"]:
+                current["active"] = key
+                if key in ("connector", "config"):
+                    if key in current["seen"]:
+                        raise ValueError(f"Duplicate connector property {key!r}.")
+                    current["seen"].add(key)
+                if key == "connector":
+                    current["type"] = scalar(value)
+                elif key == "config" and value and value != "{}" and not value.startswith("#"):
+                    raise ValueError("Expected an indented connector config mapping.")
+            elif current["active"] == "config":
+                if current["config_indent"] is None:
+                    current["config_indent"] = indent
+                if indent == current["config_indent"] and key in ("itemId", "workspaceId"):
+                    if key in current["config"]:
+                        raise ValueError(f"Duplicate connector config property {key!r}.")
+                    current["config"][key] = scalar(value)
+    mappings = []
+    for alias, connector in connectors.items():
+        if not connector["type"]:
+            raise ValueError(f"Connector {alias!r} has no explicit type.")
+        if connector["type"] != "fabric-semanticmodel":
+            continue
+        config = connector["config"]
+        identifiers = [config.get(key, "") for key in ("itemId", "workspaceId")]
+        if not all(re.fullmatch(FABRIC_APP_GUID_PATTERN, value) and uuid.UUID(value).int for value in identifiers):
+            raise ValueError(f"Semantic-model connector {alias!r} requires valid itemId and workspaceId.")
+        mappings.append({
+            "connectionAlias": alias, "modelId": identifiers[0].lower(),
+            "modelWorkspaceId": identifiers[1].lower(), "evidence": "SavedConnectorConfiguration"
+        })
+    return mappings
 
 
 def _map_fabric_app_queries(queries, models):
@@ -1384,6 +2197,601 @@ def _map_fabric_app_queries(queries, models):
     return queries
 
 
+def _fabric_app_dax_references(query):
+    text = query["QueryText"]
+    expressions = query.get("TemplateExpressions", [])
+    value_expressions = set(query.get("TemplateValueExpressions", []))
+    constants = query.get("TemplateConstants", {})
+    fragment = query["Evidence"] in ("DaxFragment", "ConfigExpression")
+    marker = "__ImpactIQDynamicExpression__"
+    while marker in text:
+        marker += "_"
+
+    def expand_expression(expression, depth=0):
+        name = expression.strip()
+        if name in value_expressions:
+            return " 0 "
+        if name in constants:
+            return constants[name]
+        pieces = []
+        nesting = 0
+        cursor = 0
+        while depth < 4 and cursor < len(expression):
+            character = expression[cursor]
+            if character in "\"'`":
+                end = cursor + 1
+                while end < len(expression):
+                    if expression[end] == "\\":
+                        end += 2
+                    elif expression.startswith("${", end) and character == "`":
+                        spans = _fabric_app_interpolations(expression[end:])
+                        if not spans:
+                            raise ValueError("Invalid nested JavaScript interpolation.")
+                        end += spans[0][1]
+                    elif expression[end] == character:
+                        break
+                    else:
+                        end += 1
+                if end >= len(expression):
+                    raise ValueError("Unterminated JavaScript branch literal.")
+                body = expression[cursor + 1:end]
+                if nesting == 0:
+                    if character == "`":
+                        for start, stop, nested in reversed(_fabric_app_interpolations(body)):
+                            body = body[:start] + expand_expression(nested, depth + 1) + body[stop:]
+                        pieces.append(_decode_javascript_string(body))
+                    else:
+                        body = _decode_javascript_string(body)
+                        if re.search(r"(?<![\w.])[A-Z][A-Z0-9.]{2,}\s*\(|(?<![\w'\]])\[[A-Za-z_][^\]]*\]", body):
+                            pieces.append(body)
+                cursor = end + 1
+                continue
+            if character in "([{":
+                nesting += 1
+            elif character in ")]}":
+                nesting -= 1
+            cursor += 1
+        return " " + " ".join(pieces) + " " if pieces else marker
+
+    for expression in sorted(expressions, key=len, reverse=True):
+        text = text.replace("${" + expression + "}", expand_expression(expression))
+    if (expressions or query["Evidence"] == "DynamicTemplate") and "${" in text:
+        raise ValueError("A JavaScript interpolation could not be separated from the DAX.")
+    lexer = re.compile(
+        r'(?P<space>\s+)|(?P<comment>//[^\r\n]*|--[^\r\n]*|/\*[\s\S]*?\*/)'
+        r'|(?P<string>"(?:[^"]|"")*")|(?P<table>\'(?:[^\']|\'\')*\')'
+        r'|(?P<field>\[(?:[^\]]|\]\])*\])|(?P<word>[^\W\d][\w.]*)'
+        r'|(?P<number>\d+(?:\.\d+)?)|(?P<punct>[^\s])'
+    )
+    tokens = []
+    position = 0
+    while position < len(text):
+        match = lexer.match(text, position)
+        if match is None:
+            raise ValueError(f"Invalid DAX token at position {position}.")
+        position = match.end()
+        kind, value = match.lastgroup, match[0]
+        if kind in ("space", "comment"):
+            continue
+        if kind == "punct" and value in ('"', "'", "["):
+            if fragment:
+                continue
+            raise ValueError(f"Unterminated DAX identifier or string at position {match.start()}.")
+        if value == "/" and text[position:position + 1] == "*":
+            raise ValueError("Unterminated DAX comment.")
+        if kind in ("string", "table", "field"):
+            delimiter = {"string": '"', "table": "'", "field": "]"}[kind]
+            value = value[1:-1].replace(delimiter * 2, delimiter)
+        tokens.append((kind, value))
+
+    def token(index):
+        return tokens[index] if 0 <= index < len(tokens) else ("", "")
+
+    def word(index):
+        return token(index)[1].casefold()
+
+    variables = set()
+    local_measures = set()
+    definitions = set()
+    for index, (kind, value) in enumerate(tokens):
+        if kind != "word":
+            continue
+        if value.casefold() == "var" and token(index + 1)[0] == "word":
+            variables.add(word(index + 1))
+        if value.casefold() in ("column", "table", "function") and index > 0 and word(index - 1) != "(":
+            raise ValueError("Query-scoped COLUMN/TABLE/FUNCTION definitions require engine validation.")
+        if value.casefold() == "measure" and token(index + 2)[0] == "field":
+            local_measures.add(("", word(index + 2)))
+            local_measures.add((word(index + 1), word(index + 2)))
+            definitions.update((index + 1, index + 2))
+    depths = []
+    depth = 0
+    for kind, value in tokens:
+        depths.append(depth)
+        if kind == "punct":
+            depth += int(value in ("(", "{")) - int(value in (")", "}"))
+    variable_ranges = {}
+    for index in range(len(tokens) - 3):
+        if token(index)[0] != "word" or word(index) != "var" or word(index + 2) != "=":
+            continue
+        end = index + 3
+        while end < len(tokens):
+            if depths[end] < depths[index] or (
+                depths[end] == depths[index]
+                and ((token(end)[0] == "word" and word(end) in ("var", "return", "evaluate")) or word(end) in (")", "}"))
+            ):
+                break
+            end += 1
+        variable_ranges.setdefault(word(index + 1), []).append((index + 3, end))
+
+    def reachable(start, end):
+        ranges = [(start, end)]
+        seen = set()
+        cursor = 0
+        while cursor < len(ranges):
+            first, last = ranges[cursor]
+            cursor += 1
+            for index in range(first, last):
+                name = word(index)
+                candidates = variable_ranges.get(name, [])
+                if token(index)[0] == "word" and name not in seen and len(candidates) == 1:
+                    seen.add(name)
+                    ranges.extend(candidates)
+        return ranges
+
+    reserved = set((
+        "DEFINE EVALUATE VAR MEASURE RETURN ORDER BY ASC DESC IN NOT AND OR TRUE FALSE INTEGER STRING DOUBLE BOOLEAN "
+        "DATETIME CURRENCY VARIANT BLANK DAY WEEK MONTH QUARTER YEAR SECOND MINUTE HOUR SKIP DENSE BOTH NONE ONEWAY "
+        "ONEWAY_LEFTFILTERSRIGHT ONEWAY_RIGHTFILTERSLEFT DEFAULT FIRST LAST KEEP IGNORE STRICT RELAXED EXTENDING PRECISE "
+        "BLANKS ANCHORED START AT ABS REL"
+    ).casefold().split())
+    iterators = set("FILTER SUMX AVERAGEX MINX MAXX COUNTX COUNTAX PRODUCTX CONCATENATEX ADDCOLUMNS SELECTCOLUMNS RANKX GENERATE".casefold().split())
+    table_first = iterators | set("COUNTROWS VALUES DISTINCT ALL ALLNOBLANKROW ALLSELECTED ALLEXCEPT REMOVEFILTERS SUMMARIZE GROUPBY CALCULATETABLE RELATEDTABLE TREATAS".casefold().split())
+    all_table_args = set("UNION INTERSECT EXCEPT CROSSJOIN GENERATE GENERATEALL NATURALINNERJOIN NATURALLEFTOUTERJOIN".casefold().split())
+    aliases = {}
+    frames = []
+    references = []
+    output_ranges = []
+    ordering = False
+    opaque = bool(expressions and marker in text)
+    for index, (kind, value) in enumerate(tokens):
+        previous_kind, previous = token(index - 1)
+        next_kind, next_value = token(index + 1)
+        lowered = value.casefold()
+        if kind == "word" and lowered == "evaluate":
+            ordering = False
+            end = index + 1
+            while end < len(tokens) and not (depths[end] == 0 and token(end)[0] == "word" and word(end) in ("order", "evaluate")):
+                end += 1
+            output_ranges = reachable(index + 1, end)
+        if kind == "word" and lowered == "by" and previous.casefold() == "order":
+            ordering = True
+        if kind == "punct" and value == "(":
+            frame = {"function": previous.casefold(), "argument": 0, "braces": 0, "table": "", "inputs": set(), "start": index, "end": -1}
+            frames.append(frame)
+            if frame["function"] == "generateseries":
+                aliases.setdefault("value", []).append(frame)
+            continue
+        if kind == "punct" and value == ")":
+            if not frames:
+                if fragment:
+                    continue
+                raise ValueError("Unbalanced DAX parentheses.")
+            frames.pop()["end"] = index
+            continue
+        frame = frames[-1] if frames else None
+        if frame and kind == "punct":
+            if value == "{":
+                frame["braces"] += 1
+                if previous_kind == "punct" and previous in ("(", ","):
+                    constructor_depth = 0
+                    for end in range(index, len(tokens)):
+                        if token(end)[0] != "punct":
+                            continue
+                        constructor_depth += int(word(end) == "{") - int(word(end) == "}")
+                        if constructor_depth == 0:
+                            aliases.setdefault("value", []).append({"start": index, "end": end})
+                            break
+            elif value == "}":
+                frame["braces"] -= 1
+            elif value == "," and frame["braces"] == 0:
+                frame["argument"] += 1
+        if frame and frame["argument"] == 0 and previous == "(" and kind in ("table", "word") and next_value != "(":
+            if lowered not in variables:
+                frame["table"] = value
+        if kind == "word" and lowered in variables and next_value != "(" and previous.casefold() != "var":
+            for active in frames:
+                if active["argument"] == 0:
+                    active["inputs"].add(lowered)
+        if frame and kind == "string" and frame["braces"] == 0 and previous in ("(", ","):
+            function, argument = frame["function"], frame["argument"]
+            if (
+                (function in ("row", "datatable") and argument % 2 == 0)
+                or (function in ("selectcolumns", "addcolumns") and argument % 2 == 1)
+                or function in ("summarize", "summarizecolumns", "groupby", "rollupaddissubtotal")
+            ):
+                aliases.setdefault(lowered, []).append(frame)
+        if index in definitions:
+            continue
+        if next_kind != "field" and (
+            kind == "table" or (
+                kind == "word" and lowered not in reserved and lowered not in variables
+                and next_value != "(" and previous.casefold() != "var" and not re.fullmatch(r"__[A-Z][A-Z0-9_]*__", value)
+            )
+        ):
+            required = previous_kind == "word" and previous.casefold() == "evaluate"
+            if frame and previous_kind == "punct" and previous in ("(", ","):
+                required = required or (
+                    frame["argument"] == 0 and frame["function"] in table_first
+                    or frame["function"] in all_table_args
+                    or frame["function"] == "topn" and frame["argument"] == 1
+                )
+            if not (expressions and value == marker and not required) and not (fragment and kind != "table"):
+                references.append({
+                    "kind": "Table" if kind == "table" or required else "PossibleTable",
+                    "table": value, "name": "", "context": "", "alias": False,
+                    "dynamic": bool(expressions and marker in value), "local": opaque and kind == "word"
+                })
+        if kind != "field":
+            continue
+        qualified = previous_kind in ("table", "word") and previous.casefold() not in reserved
+        table = previous if qualified else ""
+        if (table.casefold(), lowered) in local_measures:
+            continue
+        context = next((active["table"] for active in reversed(frames) if active["table"] and active["function"] in iterators), "")
+        visible = False
+        if not qualified and lowered in aliases:
+            visible_ranges = list(output_ranges) if ordering else []
+            if not ordering:
+                for active in frames:
+                    visible_ranges.append((active["start"], index))
+                    for variable in active["inputs"]:
+                        if len(variable_ranges.get(variable, [])) == 1:
+                            visible_ranges.extend(reachable(*variable_ranges[variable][0]))
+            visible = any(
+                definition["end"] >= 0 and definition["end"] < index
+                and any(first <= definition["start"] and definition["end"] <= last for first, last in visible_ranges)
+                for definition in aliases[lowered]
+            )
+        references.append({
+            "kind": "Field", "table": table, "name": value, "context": context, "alias": visible,
+            "dynamic": bool(expressions and (marker in table or marker in value)), "local": opaque and not table
+        })
+    if frames and not fragment:
+        raise ValueError("Unbalanced DAX parentheses.")
+    for reference in list(references):
+        if reference["kind"] == "Field" and reference["table"] and marker not in reference["table"] and reference["name"] == marker:
+            references.extend({
+                "kind": "Field", "table": reference["table"], "name": candidate,
+                "context": "", "alias": False, "dynamic": False, "local": False, "catalog": True
+            } for candidate in query.get("TemplateFieldCatalog", []))
+    return references
+
+
+def _fabric_app_query_dependencies(queries, model_objects, app_models, datasets):
+    """Resolve direct references only within each app's configured workspace/model pairs."""
+    fragments = ("DaxFragment", "ConfigExpression")
+
+    def model_key(row):
+        return (row.get("ModelWorkspaceId", "").casefold(), row.get("ModelId", "").casefold())
+
+    def app_key(row):
+        return (row.get("AppWorkspaceId", row.get("WorkspaceId", "")).casefold(), row["AppId"].casefold())
+
+    scopes = {}
+    configured = set()
+    for mapping in app_models:
+        key = model_key(mapping)
+        if all(key):
+            scopes.setdefault(app_key(mapping), []).append(mapping)
+            configured.add(key)
+    dataset_workspaces = {}
+    for dataset in datasets:
+        dataset_workspaces.setdefault(dataset["DatasetId"].casefold(), set()).add(dataset["WorkspaceId"].casefold())
+    models = {}
+    for row in model_objects:
+        object_type = row.get("Type", "")
+        if object_type.endswith("Column"):
+            object_type = "Column"
+        if object_type not in ("Table", "Column", "Measure") or not row.get("ModelID"):
+            continue
+        model_id = row["ModelID"].casefold()
+        workspace_id = row.get("ModelWorkspaceId") or row.get("WorkspaceId", "")
+        if not workspace_id and len(dataset_workspaces.get(model_id, ())) == 1:
+            workspace_id = next(iter(dataset_workspaces[model_id]))
+        key = (workspace_id.casefold(), model_id)
+        if key not in configured:
+            continue
+        model = models.setdefault(key, {"objects": {}, "fields": {}, "names": {}, "name": row.get("ModelName", "")})
+        table, name = row.get("Table", ""), row.get("Name", "")
+        object_key = (object_type, table.casefold(), name.casefold())
+        object_row = {"key": object_key, "type": object_type, "table": table, "name": name}
+        model["objects"][object_key] = object_row
+        if object_type in ("Column", "Measure"):
+            model["fields"][(table.casefold(), name.casefold())] = object_row
+            model["names"].setdefault((object_type, name.casefold()), {})[object_key] = object_row
+
+    def resolve(reference, key):
+        model = models.get(key)
+        if not model or reference["dynamic"]:
+            return None
+        table, name = reference["table"].casefold(), reference["name"].casefold()
+        if reference["kind"] in ("Table", "PossibleTable"):
+            return model["objects"].get(("Table", table, table))
+        if not table and reference["alias"]:
+            return None
+        if table:
+            return model["fields"].get((table, name))
+        candidates = dict(model["names"].get(("Measure", name), {}))
+        column_key = ("Column", reference["context"].casefold(), name)
+        if reference["context"] and column_key in model["objects"]:
+            candidates[column_key] = model["objects"][column_key]
+        return next(iter(candidates.values())) if len(candidates) == 1 else None
+
+    def references(query):
+        return _fabric_app_dax_references(query)
+
+    def explicit_references(refs):
+        explicit = [
+            reference for reference in refs
+            if not reference["dynamic"] and not reference["local"] and not reference.get("catalog")
+            and not reference["table"].startswith("__")
+            and (reference["kind"] == "Table" or reference["kind"] == "Field" and (reference["table"] or not reference["alias"]))
+        ]
+        explicit.extend(
+            dict(reference, kind="Table", name="", dynamic=False)
+            for reference in refs if reference["kind"] == "Field" and reference["dynamic"]
+            and reference["table"] and "__ImpactIQDynamicExpression__" not in reference["table"]
+            and not reference.get("catalog")
+        )
+        return explicit
+
+    def fit(refs, key):
+        matched = missing = 0
+        for reference in refs:
+            if resolve(reference, key):
+                matched += 1
+            elif reference["kind"] == "Table" or reference["table"]:
+                missing += 1
+        return matched, missing
+
+    def fits(refs, key, evidence):
+        matched, missing = fit(refs, key)
+        return not missing and (evidence != "ConfigExpression" or matched > 0)
+
+    def candidates(query):
+        unique = {}
+        for mapping in scopes.get(app_key(query), []):
+            key = model_key(mapping)
+            if key in models and (not query["ConnectionAlias"] or mapping["ConnectionAlias"] == query["ConnectionAlias"]):
+                unique.setdefault(key, mapping)
+        return unique
+
+    def mapped_copy(query, mapping):
+        copy = dict(query)
+        for field in ("ConnectionAlias", "ModelId", "ModelName", "ModelWorkspaceId", "ModelWorkspaceName"):
+            copy[field] = mapping[field]
+        copy["ModelMappingEvidence"] = "ObjectMatch"
+        return copy
+
+    def label(key):
+        return models.get(key, {}).get("name") or "/".join(key)
+
+    def others(reference, key, query):
+        if reference["dynamic"] or reference["local"]:
+            return []
+        keys = dict.fromkeys(model_key(mapping) for mapping in scopes.get(app_key(query), []))
+        return [label(other) for other in keys if other != key and resolve(reference, other)][:5]
+
+    items = []
+    for query in queries:
+        try:
+            refs = references(query)
+            parse_error = ""
+        except ValueError as error:
+            refs, parse_error = [], str(error)
+        explicit = explicit_references(refs)
+        variants = [query]
+        partial = False
+        if not all(model_key(query)) and not parse_error:
+            available = candidates(query)
+            chosen = {
+                key: mapping for key, mapping in available.items()
+                if fit(explicit, key)[0] > 0 and fits(explicit, key, query["Evidence"])
+            }
+            if not chosen and query["Evidence"] not in fragments:
+                chosen = {key: mapping for key, mapping in available.items() if fit(explicit, key)[0] > 0}
+                partial = bool(chosen)
+            if chosen:
+                variants = [mapped_copy(query, mapping) for mapping in chosen.values()]
+        group = tuple(query[field] for field in ("WorkspaceId", "AppId", "SourceUrl", "QuerySymbol", "Evidence", "QueryText"))
+        for variant in variants:
+            key = model_key(variant)
+            scope_keys = {model_key(mapping) for mapping in scopes.get(app_key(variant), [])}
+            items.append({
+                "query": variant, "key": key, "configured": key in scope_keys,
+                "refs": refs, "explicit": explicit, "error": parse_error,
+                "group": group, "partial": partial, "drop": False, "selection": "",
+                "rejected": "", "fitting": "", "unlinked": False
+            })
+    groups = {}
+    for item in items:
+        groups.setdefault(item["group"], []).append(item)
+    for group in groups.values():
+        available = [item for item in group if item["configured"] and item["key"] in models and not item["error"]]
+        if not available:
+            continue
+        query = available[0]["query"]
+        explicit = available[0]["explicit"]
+        keys = list(dict.fromkeys(item["key"] for item in available))
+        fitting = [key for key in keys if fits(explicit, key, query["Evidence"])]
+        rejected = [key for key in keys if key not in fitting]
+        selection = (
+            "NoCandidateFits" if not fitting else "" if len(keys) < 2 else
+            "AmbiguousModel" if not rejected else "ObjectMatch" if len(fitting) == 1 else "ObjectMatchMultiple"
+        )
+        for item in available:
+            item["selection"] = "PartialMatch" if item["partial"] else selection
+            item["rejected"] = "; ".join(label(key) for key in rejected) if fitting else ""
+            item["drop"] = bool(fitting and item["key"] in rejected)
+        if not fitting and query["Evidence"] in fragments:
+            homes = {
+                model_key(mapping): mapping for mapping in scopes.get(app_key(query), [])
+                if model_key(mapping) in models and fit(explicit, model_key(mapping))[0] > 0
+                and fits(explicit, model_key(mapping), query["Evidence"])
+            }
+            if len(homes) == 1:
+                mapping = next(iter(homes.values()))
+                available[0].update(
+                    query=mapped_copy(query, mapping), key=model_key(mapping),
+                    selection="ReassignedByObjectMatch", rejected="; ".join(label(key) for key in keys)
+                )
+                for extra in available[1:]:
+                    extra["drop"] = True
+        unlinked_seen = False
+        for item in available:
+            if item["drop"]:
+                continue
+            if query["Evidence"] == "ConfigExpression" and not any(
+                resolve(reference, model_key(mapping))
+                for reference in explicit for mapping in scopes.get(app_key(query), [])
+            ):
+                item["drop"] = unlinked_seen
+                item["unlinked"] = True
+                unlinked_seen = True
+            if not fits(explicit, item["key"], query["Evidence"]):
+                item["fitting"] = "; ".join(
+                    label(key) for key in dict.fromkeys(model_key(mapping) for mapping in scopes.get(app_key(query), []))
+                    if key != item["key"] and key in models and fit(explicit, key)[0] > 0 and fits(explicit, key, query["Evidence"])
+                )
+    exported, edges, statuses = [], [], []
+    incomplete_reasons = {"RuntimeIdentifier", "UnexpandedTemplate", "FragmentContext", "OtherModelBranch"}
+    for item in items:
+        if item["drop"]:
+            continue
+        query, key = item["query"], item["key"]
+        identity = [query[field] for field in (
+            "WorkspaceId", "AppId", "SourceUrl", "QuerySymbol", "ConnectionAlias",
+            "ModelWorkspaceId", "ModelId", "QueryText"
+        )]
+        query_id = hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+        public = {field: query.get(field, default) for field, default in ALL_TABLE_SCHEMAS["FabricAppQueries"].items()}
+        public.update(QueryId=query_id, ModelSelection=item["selection"], RejectedModels=item["rejected"], FittingModels=item["fitting"])
+        exported.append(public)
+        status = "ResolvedStaticReferences"
+        reason = detail = ""
+        if not all(key):
+            status, reason, detail = "MissingModelMapping", "NoModelMapping", "The query has no unambiguous semantic-model mapping."
+        elif not item["configured"]:
+            status, reason, detail = "MissingModelMapping", "ModelNotConfigured", "The exact workspace/model pair is not configured for this app."
+        elif key not in models:
+            status, reason, detail = "MissingModelMetadata", "MissingModelMetadata", "No model-object metadata was extracted for this exact workspace/model pair."
+        refs = item["refs"]
+        unlinked = item["unlinked"] or (
+            query["Evidence"] == "ConfigExpression" and not all(key)
+            and not any(others(reference, ("", ""), query) for reference in refs)
+        )
+        if unlinked:
+            status = "UnlinkedConfigExpression"
+        direct = set()
+        seen_edges = set()
+        unresolved = incomplete = 0
+        if not unlinked:
+            if item["error"]:
+                refs = [{"kind": "Invalid", "table": "", "name": "", "context": "", "alias": False, "dynamic": False, "local": False}]
+            elif detail and not refs:
+                refs = [{"kind": "Field", "table": "", "name": "", "context": "", "alias": False, "dynamic": False, "local": False}]
+            for reference in refs:
+                target = resolve(reference, key) if not detail and not item["error"] else None
+                if reference.get("catalog") and not target:
+                    continue
+                if not target and reference["kind"] == "Field" and not reference["table"] and reference["alias"]:
+                    continue
+                edge_reason, edge_detail, other_models = "", "", []
+                if target is None:
+                    if item["error"]:
+                        edge_reason, edge_detail = "ParseError", item["error"]
+                    elif detail:
+                        edge_reason, edge_detail = reason, detail
+                    elif reference["dynamic"]:
+                        edge_reason = "RuntimeIdentifier"
+                    elif reference["local"]:
+                        edge_reason = "UnexpandedTemplate"
+                    elif reference["kind"] in ("Table", "PossibleTable"):
+                        edge_reason = "TableMissing"
+                    elif reference["table"]:
+                        table = reference["table"].casefold()
+                        edge_reason = "FieldMissing" if ("Table", table, table) in models[key]["objects"] else "TableMissing"
+                    else:
+                        candidate_count = len(models[key]["names"].get(("Measure", reference["name"].casefold()), {}))
+                        candidate_count += int(("Column", reference["context"].casefold(), reference["name"].casefold()) in models[key]["objects"])
+                        edge_reason = (
+                            "AmbiguousReference" if candidate_count > 1 else
+                            "FragmentContext" if query["Evidence"] == "DaxFragment" else "UnqualifiedNotFound"
+                        )
+                    if item["partial"] and edge_reason in ("TableMissing", "FieldMissing", "UnqualifiedNotFound"):
+                        edge_reason = "OtherModelBranch"
+                    other_models = others(reference, key, query)
+                    if not edge_detail:
+                        edge_detail = {
+                            "RuntimeIdentifier": "The table or field name is chosen at runtime; no model object was guessed.",
+                            "UnexpandedTemplate": "This name may be defined by an unexpanded JavaScript fragment.",
+                            "FragmentContext": "An unqualified fragment name may be a row-context or generated column.",
+                            "OtherModelBranch": "This inferred candidate model matches only part of the query.",
+                            "AmbiguousReference": "More than one model object matches this unqualified name; no object was guessed."
+                        }.get(edge_reason, f"Reference {reference['table']!r}[{reference['name']}] was not found in model {label(key)!r}.")
+                    if other_models:
+                        edge_detail += " The exact reference exists in: " + "; ".join(other_models) + "."
+                    target = {
+                        "type": "Table" if reference["kind"] in ("Table", "PossibleTable") else "Unknown",
+                        "table": reference["table"], "name": reference["name"] or reference["table"]
+                    }
+                kind = "Catalog field reference" if reference.get("catalog") else "Direct query reference"
+                edge_key = (target["type"], target["table"].casefold(), target["name"].casefold(), kind)
+                if edge_key in seen_edges:
+                    continue
+                seen_edges.add(edge_key)
+                if edge_reason:
+                    unresolved += 1
+                    incomplete += int(edge_reason in incomplete_reasons)
+                    if item["partial"]:
+                        continue
+                elif kind == "Direct query reference":
+                    direct.add(edge_key)
+                edge = {field: query[field] for field in (
+                    "WorkspaceId", "WorkspaceName", "AppId", "AppName", "QuerySymbol",
+                    "ConnectionAlias", "ModelWorkspaceId", "ModelWorkspaceName", "ModelId", "ModelName"
+                )}
+                edge.update(
+                    QueryId=query_id, ObjectName=query["QuerySymbol"], ObjectType="Query",
+                    DependsOn=target["name"], DependsOnType=target["type"], DependsOnTable=target["table"],
+                    DependencyKind=kind, DependencyDepth=1, Resolution="Unresolved" if edge_reason else "Resolved",
+                    Detail=edge_detail, ReasonCode=edge_reason, ExistsInOtherModels="; ".join(other_models)
+                )
+                edges.append(edge)
+            if not detail:
+                status = (
+                    "UnresolvedReferences" if unresolved > incomplete else
+                    "PartialFragment" if query["Evidence"] in fragments else
+                    "PartialDynamicTemplate" if query["Evidence"] == "DynamicTemplate" else
+                    "PartialComposition" if unresolved else "ResolvedStaticReferences"
+                )
+        coverage = (
+            "A bracketed name that matches no object in this app's configured models with available metadata. No dependency was recorded."
+            if unlinked else
+            "Inferred candidate model: only metadata-matched dependencies are listed. Unmatched/runtime references are omitted from edges but counted. This is not a confirmed execution mapping."
+            if item["partial"] else
+            "Direct metadata-matched query references only. Measure/formula dependencies and inferred home tables are excluded. Runtime JavaScript and unvisited assets are not proven by this extract."
+        )
+        statuses.append({
+            "QueryId": query_id, "AppId": query["AppId"], "AppName": query["AppName"],
+            "QuerySymbol": query["QuerySymbol"], "ModelId": query["ModelId"], "Status": status,
+            "DirectObjectCount": len(direct), "UnresolvedCount": unresolved, "IncompleteCount": incomplete,
+            "ModelSelection": item["selection"], "FittingModels": item["fitting"], "Coverage": coverage
+        })
+    return exported, edges, statuses
+
+
 def _capture_fabric_app_queries(app_item, dataset_lookup, workspace_lookup):
     workspace_id = app_item["WorkspaceId"]
     workspace_name = app_item["WorkspaceName"]
@@ -1397,230 +2805,88 @@ def _capture_fabric_app_queries(app_item, dataset_lookup, workspace_lookup):
         "CaptureStatus": "Failed",
         "CaptureError": "",
         "AssetsInspected": 0,
-        "FailedAssets": 0
+        "FailedAssets": 0,
+        "SkippedAssets": 0
     }
     queries = []
     mappings = []
-    stage = "Discovery"
-    session = requests.Session()
+    warnings = []
+    files = {}
+    models = []
+    stage = "Definition export"
+    fabric_client = FabricRestClient()
     try:
-        fabric_client = FabricRestClient()
-        item_endpoint = f"v1/workspaces/{workspace_id}/appBackends/{app_id}"
-        deployment = _fabric_rest_json(
-            fabric_client, f"{item_endpoint}/__private/deploy/status"
+        files = _fabric_app_definition_files(
+            _get_fabric_app_definition(fabric_client, workspace_id, app_id)
         )
-        extended = _fabric_rest_json(
-            fabric_client, f"{item_endpoint}/__private/extended-properties"
-        )
-        hosting = _validated_fabric_app_uri(deployment["hostingUrl"], ".fabricapps.net")
-        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.webapp(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.fabricapps\.net", hosting.hostname or ""):
-            raise ValueError("Unexpected Fabric App hosting URL.")
-        workload = _validated_fabric_app_uri(
-            extended["extendedProperties"]["BaaSEndpoint"],
-            ".pbidedicated.windows.net"
-        )
-        if hosting.path not in ("", "/"):
-            raise ValueError(
-                f"Fabric App hosting URL has an unexpected path: {hosting.path}"
-            )
-        expected_workload_path = (
-            f"/workspaces/{workspace_id}/appbackends/{app_id}".lower()
-        )
-        if not workload.path.rstrip("/").lower().endswith(expected_workload_path):
-            raise ValueError(
-                "Fabric App workload URL does not match the requested workspace and app."
-            )
-        origin = f"{hosting.scheme}://{hosting.netloc}"
-
-        stage = "Workload authentication"
-        power_bi_token = _fabric_app_token("https://analysis.windows.net/powerbi/api")
-        power_bi_headers = {"Authorization": f"Bearer {power_bi_token}"}
-        cluster_info = _fabric_app_request(
-            session, "GET", "https://api.powerbi.com/metadata/cluster", power_bi_headers
-        ).json()
-        cluster = _validated_fabric_app_uri(cluster_info["backendUrl"], ".analysis.windows.net")
-        cluster_origin = f"{cluster.scheme}://{cluster.netloc}"
-        power_bi_headers["X-PowerBI-ResourceKey"] = workspace_id
-        claims = {
-            "workspaceObjectId": workspace_id,
-            "workloadType": "BaaS",
-            "artifacts": [{"artifactType": "AppBackend", "artifactObjectId": app_id}]
-        }
-        mwc = _fabric_app_request(
-            session,
-            "POST",
-            f"{cluster_origin}/metadata/v201606/generatemwctokenv2",
-            power_bi_headers,
-            claims
-        ).json()
-        if not mwc.get("Token") or mwc.get("TargetUriHost", "").lower() != (workload.hostname or "").lower():
-            raise ValueError("Workload token target mismatch.")
-
-        workload_headers = {
-            "Authorization": f"MwcToken {mwc['Token']}",
-            "x-ms-workload-resource-moniker": app_id
-        }
-        runtime_warning = ""
         try:
-            runtime_url = f"{extended['extendedProperties']['BaaSEndpoint'].rstrip('/')}/api/projectRuntimeSettings"
-            runtime_settings = _fabric_app_request(
-                session, "GET", runtime_url, workload_headers
-            ).json()
-            connectors = runtime_settings.get("serviceSettings", {}).get("connectors", {})
-            for alias, connector in connectors.items():
-                if connector.get("connector") != "fabric-semanticmodel":
-                    continue
-                config = connector.get("config", {})
-                model_id = config.get("itemId", "")
-                model_workspace_id = config.get("workspaceId", "")
-                if (
-                    re.fullmatch(FABRIC_APP_GUID_PATTERN, model_id, re.IGNORECASE)
-                    and re.fullmatch(FABRIC_APP_GUID_PATTERN, model_workspace_id, re.IGNORECASE)
-                ):
-                    mappings.append({
-                        "connectionAlias": alias,
-                        "modelId": model_id,
-                        "modelWorkspaceId": model_workspace_id,
-                        "evidence": "BackendConnectorConfiguration"
-                    })
+            mappings = _fabric_app_configured_models(files["rayfin.yml"].decode("utf-8-sig"))
         except Exception as error:
-            runtime_warning = f"Runtime connector settings were unavailable: {error}"
-
-        stage = "Hosting authentication"
-        verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
-        challenge = base64.urlsafe_b64encode(
-            hashlib.sha256(verifier.encode("ascii")).digest()
-        ).decode().rstrip("=")
-        state = uuid.uuid4().hex
-        handoff = _fabric_app_request(
-            session,
-            "POST",
-            f"{extended['extendedProperties']['BaaSEndpoint'].rstrip('/')}/api/auth/v1/brokered/authorize",
-            workload_headers,
-            {
-                "returnOrigin": origin,
-                "codeChallenge": challenge,
-                "codeChallengeMethod": "S256",
-                "state": state
-            }
-        ).json()
-        if not handoff.get("handoffCode") or handoff.get("state") != state:
-            raise ValueError("Hosting handoff state mismatch.")
-        _fabric_app_request(
-            session,
-            "GET",
-            f"{origin}/?_hc={quote(handoff['handoffCode'], safe='')}",
-            {
-                "Accept": "application/json",
-                "x-rayfin-sh-code-verifier": verifier,
-                "x-ms-workload-resource-moniker": app_id
-            }
+            warnings.append(f"Saved connector configuration could not be read: {error}")
+        stage = "Saved frontend parsing"
+        frontend = next((
+            prefix for prefix in ("frontend/static-app/", "frontend/static/")
+            if any(path.startswith(prefix) for path in files)
+        ), None)
+        if frontend is None:
+            raise ValueError("No saved static-app or static frontend was found. Hosted assets will not be downloaded.")
+        if frontend + "index.html" in files:
+            parser = _FabricAppHtmlParser()
+            parser.feed(files[frontend + "index.html"].decode("utf-8-sig"))
+            capture["FailedAssets"] += parser.inline_script_count + int(parser.has_base)
+            if parser.inline_script_count or parser.has_base:
+                warnings.append("Inline scripts and HTML base URLs require manual review.")
+        scripts = sorted(
+            (path for path in files if path.startswith(frontend) and path.lower().endswith((".js", ".mjs"))),
+            key=str.casefold
         )
-
-        stage = "Asset discovery"
-        app_html = _fabric_app_request(
-            session, "GET", f"{origin}/", {"Accept": "text/html"}
-        ).text
-        if re.search(r"<title>\s*Sign in required\s*</title>", app_html, re.IGNORECASE):
-            raise RuntimeError("Hosting session did not serve the Fabric app.")
-        parser = _FabricAppHtmlParser()
-        parser.feed(app_html)
-        pending = [urljoin(f"{origin}/", source) for source in parser.script_sources]
-        seen = set()
-        failed_assets = parser.inline_script_count + int(parser.has_base or not parser.script_sources)
-        failure_details = []
-        if parser.inline_script_count:
-            failure_details.append(
-                f"{parser.inline_script_count} inline script(s) require manual review"
-            )
-        if parser.has_base:
-            failure_details.append("HTML base URL requires manual review")
-        if not parser.script_sources:
-            failure_details.append("no external script sources were discovered")
-        while pending and capture["AssetsInspected"] < MAX_FABRIC_APP_ASSETS:
-            asset_url = pending.pop(0)
-            if asset_url in seen:
-                continue
-            seen.add(asset_url)
-            asset = urlparse(asset_url)
-            if (
-                f"{asset.scheme}://{asset.netloc}" != origin
-                or asset.username
-                or asset.password
-                or asset.query
-                or asset.fragment
-            ):
-                failed_assets += 1
-                failure_details.append(f"rejected asset URL: {asset_url}")
-                continue
+        assets = []
+        for path in scripts:
             capture["AssetsInspected"] += 1
             try:
-                response = _fabric_app_request(session, "GET", asset_url)
-                if "text/html" in response.headers.get("Content-Type", "").lower():
+                if len(files[path]) > 20 * 1024 * 1024:
+                    raise ValueError("Script exceeds the 20 MB asset limit.")
+                content = files[path].decode("utf-8-sig")
+                if re.match(r"^\s*(?:<!doctype\s+html|<html\b)", content, re.IGNORECASE):
                     raise RuntimeError("Expected JavaScript but received HTML.")
-                catalog = _extract_fabric_app_catalog(response.text)
-                if catalog["queries"]:
-                    candidate_aliases = sorted({
-                        alias
-                        for query in catalog["queries"]
-                        for alias in query["connectionAliases"]
-                        if alias
-                    })
-                    log(
-                        f"    Parsed {len(catalog['queries'])} DAX candidates from "
-                        f"{asset.path.rsplit('/', 1)[-1] or '/'}; "
-                        f"candidate aliases: {candidate_aliases or ['<none>']}"
-                    )
-                backend_aliases = {
-                    mapping["connectionAlias"]
-                    for mapping in mappings
-                    if mapping["evidence"] == "BackendConnectorConfiguration"
+                asset = {
+                    "uri": "https://fabric-app.invalid/" + quote(path[len(frontend):], safe="/"),
+                    "path": path, "catalog": {"queries": [], "constants": {}, "fieldCatalog": []}
                 }
-                for mapping in catalog["modelMappings"]:
-                    if mapping["connectionAlias"] not in backend_aliases:
-                        mappings.append(mapping)
-                for query in catalog["queries"]:
-                    aliases = query["connectionAliases"] or [""]
-                    for alias in aliases:
-                        queries.append({
-                            "WorkspaceId": workspace_id,
-                            "WorkspaceName": workspace_name,
-                            "AppId": app_id,
-                            "AppName": app_name,
-                            "QuerySymbol": query["symbol"],
-                            "Evidence": query["evidence"],
-                            "QueryText": query["text"],
-                            "SourceUrl": asset_url,
-                            "ConnectionAlias": alias,
-                            "ModelId": "",
-                            "ModelName": "",
-                            "ModelWorkspaceId": "",
-                            "ModelWorkspaceName": "",
-                            "ModelMappingEvidence": ""
-                        })
-                pending.extend(urljoin(asset_url, reference) for reference in catalog["scriptReferences"])
+                if _fabric_app_needs_parsing(content):
+                    asset["catalog"] = _extract_fabric_app_catalog(content)
+                else:
+                    asset["_source"] = content
+                assets.append(asset)
             except Exception as error:
-                failed_assets += 1
-                failure_details.append(f"{asset_url}: {error}")
-                log(f"    Warning: Fabric app asset skipped ({asset_url}): {error}")
-
-        capture["FailedAssets"] = failed_assets
-        warnings = []
-        if runtime_warning:
-            warnings.append(runtime_warning)
-        if failed_assets or pending:
-            detail = "; ".join(failure_details[:3])
-            if pending:
-                detail = f"{detail}; {len(pending)} asset(s) remained after the limit".strip("; ")
-            warnings.append(
-                "Some scripts were skipped or unavailable, or the asset limit was reached."
-                + (f" Details: {detail}" if detail else "")
-            )
+                capture["FailedAssets"] += 1
+                warnings.append(f"Saved script {path!r} could not be inspected: {error}")
+        try:
+            _link_fabric_app_catalogs(assets)
+        except Exception as error:
+            warnings.append(f"Imported templates could not be linked across saved scripts: {error}")
+        for asset in assets:
+            catalog = asset["catalog"]
+            for query in catalog["queries"]:
+                for alias in query["connectionAliases"] or [""]:
+                    queries.append({
+                        "WorkspaceId": workspace_id, "WorkspaceName": workspace_name,
+                        "AppId": app_id, "AppName": app_name, "QuerySymbol": query["symbol"],
+                        "Evidence": query["evidence"], "QueryText": query["text"],
+                        "SourceUrl": f"fabric-definition://{workspace_id}/{app_id}/" + quote(asset["path"], safe="/"),
+                        "ConnectionAlias": alias, "ModelId": "", "ModelName": "",
+                        "ModelWorkspaceId": "", "ModelWorkspaceName": "", "ModelMappingEvidence": "",
+                        "UnexpandedSource": query["unexpandedSource"],
+                        "TemplateExpressions": query["expressions"],
+                        "TemplateValueExpressions": query["valueExpressions"],
+                        "TemplateConstants": catalog["constants"],
+                        "TemplateFieldCatalog": catalog["fieldCatalog"]
+                    })
         if not queries:
-            warnings.append(
-                "No DAX literals were found; static inspection does not prove that the app has no queries."
-            )
-
+            warnings.append("No DAX literals were found in inspected scripts; this does not prove absence of queries.")
+    except Exception as error:
+        warnings.append(f"{stage} failed: {error}")
+    try:
         unique_mappings = {}
         for mapping in mappings:
             if not all(mapping[field] for field in ("connectionAlias", "modelWorkspaceId", "modelId")):
@@ -1632,9 +2898,8 @@ def _capture_fabric_app_queries(app_item, dataset_lookup, workspace_lookup):
                 mapping["evidence"],
             )
             unique_mappings.setdefault(key, mapping)
-        models = []
-        resolved_workspaces = dict(workspace_lookup)
-        resolved_datasets = dict(dataset_lookup)
+        resolved_workspaces = {key.lower(): value for key, value in workspace_lookup.items()}
+        resolved_datasets = {tuple(part.lower() for part in key): value for key, value in dataset_lookup.items()}
         for mapping in unique_mappings.values():
             model_workspace_id = mapping["modelWorkspaceId"]
             model_id = mapping["modelId"]
@@ -1682,28 +2947,15 @@ def _capture_fabric_app_queries(app_item, dataset_lookup, workspace_lookup):
                 "Evidence": mapping["evidence"]
             })
 
-        configured_aliases = {model["ConnectionAlias"] for model in models}
-        log(
-            f"    Configured Fabric app aliases: "
-            f"{sorted(configured_aliases) or ['<none>']}"
-        )
         queries = _map_fabric_app_queries(queries, models)
         if not models:
-            warnings.append(
-                "No semantic-model targets were discovered in backend connector settings or app scripts; query model fields remain blank."
-            )
-
-        capture["CaptureStatus"] = "Partial" if warnings else "Succeeded"
-        capture["CaptureError"] = " ".join(warnings)
-        return capture, models, queries
+            warnings.append("No semantic-model targets were discovered in the saved connector configuration; query model fields remain blank.")
     except Exception as error:
-        capture["CaptureError"] = (
-            f"{stage} failed: {error}. Check sign-in, app permissions, "
-            "prerequisites, and preview API availability."
-        )
-        return capture, [], []
-    finally:
-        session.close()
+        warnings.append(f"Model mapping failed: {error}")
+    capture["SkippedAssets"] = capture["FailedAssets"]
+    capture["CaptureStatus"] = ("Partial" if models or queries else "Failed") if warnings else "StaticAssetsInspected"
+    capture["CaptureError"] = " ".join(warnings)
+    return capture, models, queries
 
 # ==============================================================  
 # PARALLEL API HELPERS FOR PERFORMANCE
@@ -2286,7 +3538,8 @@ else:
                     "CaptureStatus": "Failed",
                     "CaptureError": f"Unexpected extraction failure: {e}",
                     "AssetsInspected": 0,
-                    "FailedAssets": 0
+                    "FailedAssets": 0,
+                    "SkippedAssets": 0
                 }
                 models = []
                 queries = []
@@ -2304,6 +3557,10 @@ else:
 # WRITE TO LAKEHOUSE
 # ==============================================================
 
+fabric_app_export_queries, fabric_app_query_dependencies, fabric_app_query_status = _fabric_app_query_dependencies(
+    fabric_app_queries_info, [], fabric_app_models_info, datasets_info
+)
+
 log("\n" + "="*80)
 log("Writing output to Lakehouse")
 log("="*80)
@@ -2313,6 +3570,11 @@ def write_table(data, name):
     _iiq_registry[name] = ("c1", data, len(data) if data else 0)
     
     if not data:
+        if name in ("FabricAppQueries", "FabricAppQueryDependencies", "FabricAppQueryDependencyStatus"):
+            empty_df = spark.createDataFrame(pd.DataFrame([ALL_TABLE_SCHEMAS[name]])).filter("1=0")
+            empty_df.write.mode("overwrite").option("overwriteSchema", "true").format("delta").saveAsTable(full_name)
+            log(f"Cleared empty Fabric App output: {full_name}\n")
+            return
         log(f"No data for {name}, skipping (already cleared at startup)\n")
         return
 
@@ -2346,7 +3608,9 @@ _iiq_write_jobs = [
     (reports_in_app_info, "AppReports"),
     (fabric_apps_info, "FabricApps"),
     (fabric_app_models_info, "FabricAppModels"),
-    (fabric_app_queries_info, "FabricAppQueries"),
+    (fabric_app_export_queries, "FabricAppQueries"),
+    (fabric_app_query_dependencies, "FabricAppQueryDependencies"),
+    (fabric_app_query_status, "FabricAppQueryDependencyStatus"),
 ]
 with _IIQ_WPool(max_workers=MAX_PARALLEL_WORKERS) as _iiq_wex:
     _iiq_wfut = [_iiq_wex.submit(write_table, _d, _n) for _d, _n in _iiq_write_jobs]
@@ -3177,6 +4441,22 @@ log("PROCESS COMPLETE")
 log(f"Finished at: {datetime.now()}")
 log(f"Total runtime: {elapsed_min():.2f} minutes")
 log("="*80)
+
+if EXTRACT_FABRIC_APP_QUERIES:
+    log("Resolving Fabric App query dependencies against extracted model objects...")
+    fabric_app_export_queries, fabric_app_query_dependencies, fabric_app_query_status = _fabric_app_query_dependencies(
+        fabric_app_queries_info, all_model_details[1:], fabric_app_models_info, datasets_info
+    )
+    for data, name in (
+        (fabric_app_export_queries, "FabricAppQueries"),
+        (fabric_app_query_dependencies, "FabricAppQueryDependencies"),
+        (fabric_app_query_status, "FabricAppQueryDependencyStatus")
+    ):
+        _iiq_write_table_c1(data, name)
+    log(
+        f"Fabric App dependencies: {len(fabric_app_query_dependencies)} edges, "
+        f"{len(fabric_app_query_status)} query status rows."
+    )
 
 # In[3]:
 
